@@ -11,12 +11,20 @@
 //! The host sends one request and waits for the answer to it; `STATE` frames may arrive between.
 //! The reader runs on its own thread so that the run loop only tests an atomic per service tick.
 
-use std::collections::VecDeque;
-use std::io::{self, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{self, Read};
 use std::path::Path;
+
+#[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
 pub const HEADER: usize = 8;
@@ -99,6 +107,7 @@ pub enum Event {
     Disconnected,
 }
 
+#[cfg(unix)]
 struct Shared {
     queue: Mutex<VecDeque<(u64, Event)>>,
     flag: AtomicBool,
@@ -106,10 +115,12 @@ struct Shared {
     epoch: AtomicU64,
 }
 
+#[cfg(unix)]
 pub struct Link {
     shared: Arc<Shared>,
 }
 
+#[cfg(unix)]
 impl Link {
     /// Bind `path` (replacing a stale socket file) and start accepting.
     ///
@@ -194,14 +205,52 @@ impl Link {
     }
 }
 
+#[cfg(unix)]
 fn push(s: &Shared, epoch: u64, ev: Event) {
     s.queue.lock().unwrap().push_back((epoch, ev));
     s.flag.store(true, Ordering::Release);
 }
 
+// Keep the controller and wire protocol available on all platforms, but do not
+// pretend to provide a host connection where this transport cannot be opened.
+#[cfg(not(unix))]
+pub struct Link {
+    _unsupported: (),
+}
+
+#[cfg(not(unix))]
+impl Link {
+    pub fn listen(_path: &Path) -> io::Result<Link> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "virtual USB socket transport requires Unix",
+        ))
+    }
+
+    pub fn pending(&self) -> bool {
+        false
+    }
+
+    pub fn pop(&self) -> Option<Event> {
+        None
+    }
+
+    pub fn send(&self, _f: &Frame) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(unix))]
+    #[test]
+    fn socket_transport_is_explicitly_unsupported() {
+        let err = match Link::listen(Path::new("unused")) {
+            Ok(_) => panic!("a Unix socket transport must not open on this platform"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
 
     #[test]
     fn a_frame_survives_the_wire() {
