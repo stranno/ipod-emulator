@@ -1326,6 +1326,8 @@ fn wire(
                     })
             };
             if let Some(done) = queued {
+                // A command for an already active device belongs to that same bench row.
+                w.set_selected(index);
                 if done.is_some() {
                     ticking_machine();
                 }
@@ -1456,7 +1458,13 @@ fn wire(
                     let started =
                         start_machine(&live, &settings.borrow(), index as usize, launch, boot);
                     match started {
-                        Ok(()) => ticking_machine(),
+                        Ok(()) => {
+                            // The Devices page can start a row other than the one the bench
+                            // currently draws. Follow the actual machine so the next power or
+                            // centre press cannot accidentally operate on the previous device.
+                            w.set_selected(index);
+                            ticking_machine();
+                        }
                         Err(f) => {
                             rail.borrow_mut().failed("start", &name, f);
                             stack.borrow_mut().go(nav::Page::Work, 1);
@@ -1998,23 +2006,32 @@ fn wire(
                 Ok(done) => {
                     // §20 item 13's Composer save point.
                     save(&settings.borrow(), &mut rail.borrow_mut());
-                    // §9.2 wants the work where work is reported. **The build is not wired**:
-                    // `work::Queue` has no `compose`, so this says so rather than leaving a device
-                    // that looks built.
-                    //
-                    // **And it offers no remedy, which is the fix.** It used to end *press the
-                    // centre button on it to finish making it*, and that button did not build this
-                    // recipe: `press_is_first_run` sent a freshly composed device into the **fixed**
-                    // first-run plan — Apple's firmware, an 8 GiB drive, Apple's software, no
-                    // `Recipe` consulted — so a device composed as Rockbox-only was told to press a
-                    // button that builds an Apple drive. The press refuses it now, and §14.1 is what
-                    // this sentence follows instead: state the refusal, state what follows from it,
-                    // and name no route that does something different.
-                    rail.borrow_mut().note(&format!(
-                        "{} is in the library. Building a composed device is not wired yet, so no \
-                         drive has been made for it.",
-                        done.device
-                    ));
+                    // An existing drive is already usable; only a composition without
+                    // one needs the unimplemented build route.
+                    let (index, has_drive) = {
+                        let s = settings.borrow();
+                        s.devices.iter().enumerate()
+                            .find(|(_, d)| d.name == done.device)
+                            .map_or((None, false), |(i, d)| (Some(i), d.names_a_disk()))
+                    };
+                    if has_drive {
+                        rail.borrow_mut().note(&format!(
+                            "{} is in the library, with its selected drive.",
+                            done.device
+                        ));
+                    } else {
+                        rail.borrow_mut().note(&format!(
+                            "{} is in the library. Building a composed device is not wired yet, so no \
+                             drive has been made for it.",
+                            done.device
+                        ));
+                    }
+                    // Select a newly saved device when no other machine owns the bench.
+                    if live.borrow().is_none() {
+                        if let (Some(w), Some(i)) = (weak.upgrade(), index) {
+                            w.set_selected(i as i32);
+                        }
+                    }
                     stack.borrow_mut().go(nav::Page::Work, 1);
                 }
             }
@@ -22117,6 +22134,31 @@ pub(crate) mod tests {
             "`machine-rule` is `true` again, which draws a project state as a law of physics"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn starting_a_second_device_selects_its_bench_row() {
+        let _held = use_a_scratch_data_dir();
+        let dir = temp_dir("select-started-device");
+        let (mut s, first) = a_composed_device(&dir);
+        let mut second = first.clone();
+        second.name = "TV-out test".into();
+        s.devices.extend([first, second]);
+        let settings = Rc::new(RefCell::new(s));
+        let w = a_window();
+        let wiring = wire(&w, settings.clone(), args::Machine::default(), Rc::new(drops::Shell::Native));
+
+        assert_eq!(w.get_selected(), 0);
+        w.invoke_start_device(1);
+        assert_eq!(w.get_selected(), 1);
+        assert_eq!(
+            wiring.live.borrow().as_ref().expect("started machine").device.name,
+            "TV-out test",
+        );
+        assert_eq!(settings.borrow().current.as_deref(), Some("TV-out test"));
+        // Join the fixture's machine before removing its drive.
+        *wiring.live.borrow_mut() = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **§11.2's *existing and new look identical*, given a surface at last.**
