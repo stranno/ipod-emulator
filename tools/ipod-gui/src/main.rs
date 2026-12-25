@@ -1015,15 +1015,13 @@ fn wire(
         // the library, and this is the tick that sees both — see `pump_machine`.
         let settings = settings.clone();
         let panel = panel.clone();
+        let work = work.clone();
+        let showing_welcome = showing_welcome.clone();
+        let repaint_all = repaint_all.clone();
         let weak = window.as_weak();
         Rc::new(move || {
             let Some(w) = weak.upgrade() else { return };
             let learned = pump_machine(&w, &live, &devices, &settings.borrow());
-            // §21.7: whatever `pump_machine` just put on the glass goes to the second view on the
-            // same tick, so the two windows cannot come to be showing different frames — which is
-            // the one way a second view of one panel could lie. It is a no-op when nothing is
-            // popped out.
-            pump_panel(&panel, &w);
             // ── The two things a running machine teaches the library ────────────────────────────
             //
             // Written here rather than inside the tick, so the function that draws sixty times a
@@ -1054,11 +1052,18 @@ fn wire(
                 }
             }
             if !learned.watching {
-                // **Nothing is running, so stop looking.** The same rule the build tick keeps, and
-                // for the same reason: a 60 Hz wakeup for the life of a window with no machine in
-                // it is a cost nobody agreed to.
+                // A completed park drops Live before the normal drawing path. Refresh the
+                // resting device and its frame after recording the park, before stopping the
+                // timer; otherwise the stale Turn off button starts a machine that is already off.
+                refresh_devices(
+                    &w, &devices, &settings.borrow(), &showing_welcome, caps, cost, None,
+                    work.borrow().making(),
+                );
                 m_timer.stop();
+                repaint_all();
             }
+            // Mirror the final state too, not the live frame from before the refresh.
+            pump_panel(&panel, &w);
         })
     };
     let ticking_machine: Rc<dyn Fn()> = {
@@ -2611,6 +2616,14 @@ fn wire(
                     throw_the_switch(&w, &live, &rail, &rows, &work, caps);
                     ticking_machine();
                 }
+                verbs::Verb::QuickOff => {
+                    // The worker still owns the drive until it exits. Keep the UI ticking
+                    // so pump_machine releases Live only after the worker finishes.
+                    if let Some(l) = live.borrow().as_ref() {
+                        l.ask_to_stop_without_save();
+                    }
+                    ticking_machine();
+                }
 
                 // ── §21.3's `Doom`, and it is issue #18's one row ──────────────────────────
                 //
@@ -3152,7 +3165,9 @@ fn wire(
                 let taken = live.borrow_mut().take();
                 taken.map(|l| {
                     let (link, name) = (l.link.clone(), l.device.name.clone());
-                    l.ask_to_park();
+                    if !link.quit.load(std::sync::atomic::Ordering::Relaxed) {
+                        l.ask_to_park();
+                    }
                     drop(l);
                     (name, link.parked.load(std::sync::atomic::Ordering::Relaxed))
                 })
@@ -4094,6 +4109,16 @@ impl Live {
         machine::Park::of(needed, dir)
     }
 
+    fn ask_to_stop_without_save(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // A park that has already started must finish. Do not start a second
+        // save, and do not revoke a save while the worker is writing its pair.
+        if !self.link.quit.load(Relaxed) {
+            self.link.save_on_quit.store(false, Relaxed);
+            self.link.quit.store(true, Relaxed);
+        }
+    }
+
     /// **Ask this machine to park, and stop it either way.** §12.4, and the order is its.
     ///
     /// The check runs *before* `save_on_quit` is set, because a park that fails for want of space
@@ -4836,6 +4861,13 @@ fn power_off(
     work: &Rc<RefCell<work::Queue>>,
     caps: rail::Caps,
 ) -> bool {
+    // A previous stop (including QuickOff) already owns the worker's exit.
+    // Repeated clicks must not turn a no-save shutdown into a disk clone.
+    if live.borrow().as_ref().is_some_and(|l| {
+        l.link.quit.load(std::sync::atomic::Ordering::Relaxed)
+    }) {
+        return false;
+    }
     // The phase, read once and released — a `Ref` held across the `ask_to_park` below would be a
     // borrow held across code that takes the same `RefCell`. §20 item 12's shape.
     let life = life(live);
@@ -5104,12 +5136,17 @@ fn pump_machine(
     let done = {
         let held = live.borrow();
         held.as_ref()
-            .filter(|l| l.parking.get())
+            // A stop without enough room for a restore point also asks the thread to quit.
+            .filter(|l| l.parking.get() || l.link.quit.load(std::sync::atomic::Ordering::Relaxed))
             .filter(|l| l.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished))
             .map(|l| {
                 (
                     l.device.name.clone(),
-                    l.link.parked.load(std::sync::atomic::Ordering::Relaxed),
+                    if l.parking.get() {
+                        l.link.parked.load(std::sync::atomic::Ordering::Relaxed)
+                    } else {
+                        0
+                    },
                 )
             })
     };
@@ -7782,6 +7819,7 @@ fn refresh_devices(
     // down on rather than reading as off. §12.6 offers fullscreen in exactly this state, and until
     // now the window could not reach it.
     if live.is_none() {
+        window.set_running(false);
         let on_glass = resting_glass(settings, window.get_selected());
         let want = glass(None, &on_glass).unwrap_or_else(dark_screen);
         // Compared before it is pushed, not because a texture is expensive to make — `dark_screen`
@@ -13101,6 +13139,92 @@ pub(crate) mod tests {
             assert_eq!(machine::cradle(Press::Centre, &l.stand(&life)).label, "parking");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quick_off_stops_without_requesting_a_new_restore_point() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _held = use_a_scratch_data_dir();
+        let dir = temp_dir("quick-off");
+        let (mut s, d) = a_composed_device(&dir);
+        s.devices.push(d.clone());
+        let settings = Rc::new(RefCell::new(s));
+        let w = a_window();
+        let wiring = wire(&w, settings, args::Machine::default(), Rc::new(drops::Shell::Native));
+
+        let l = a_machine_with_no_thread(&d);
+        l.link.out.lock().unwrap().phase = emu::Phase::Running;
+        // A quick stop must not even perform the free-space preflight.
+        l.link.snapshot_bytes.store(u64::MAX, Relaxed);
+        *wiring.live.borrow_mut() = Some(l);
+        (wiring.machine_tick)();
+        w.invoke_open_page(DrawerPage::None, 0);
+        let row = w.get_verbs().iter()
+            .find(|r| r.verb == verbs::Verb::QuickOff.ordinal()).expect("quick off is visible");
+        assert!(row.enabled);
+        w.invoke_verb_act(row.verb);
+
+        // A second click on the normal switch while shutdown is pending must
+        // not arm the park again.
+        w.invoke_primary_pressed();
+        {
+            let held = wiring.live.borrow();
+            let l = held.as_ref().expect("wait for worker completion");
+            assert!(l.link.quit.load(Relaxed));
+            assert!(!l.link.save_on_quit.load(Relaxed));
+            assert!(!l.parking.get());
+        }
+        (wiring.machine_tick)();
+        assert!(wiring.live.borrow().is_none());
+        assert!(!w.get_running());
+        assert!(!w.get_machine_takes_input());
+        let row = w.get_devices().row_data(0).unwrap();
+        assert_eq!(row.primary_label.to_string(), machine::Primary::On.label());
+        assert!(!row.running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completed_power_off_refreshes_the_bench_before_stopping_the_timer() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _held = use_a_scratch_data_dir();
+        let dir = temp_dir("power-off-refresh");
+        let (mut s, d) = a_composed_device(&dir);
+        s.devices.push(d.clone());
+        let settings = Rc::new(RefCell::new(s));
+        let w = a_window();
+        let wiring = wire(&w, settings, args::Machine::default(), Rc::new(drops::Shell::Native));
+
+        for park in [true, false] {
+            let l = a_machine_with_no_thread(&d);
+            l.link.out.lock().unwrap().phase = emu::Phase::Running;
+            *wiring.live.borrow_mut() = Some(l);
+            (wiring.machine_tick)();
+            assert!(w.get_running());
+            assert_eq!(
+                w.get_devices().row_data(0).unwrap().primary_label.to_string(),
+                machine::Primary::Off.label(),
+            );
+
+            if park {
+                // Exercise the real primary button. Zero snapshot bytes cannot be short of room.
+                w.invoke_primary_pressed();
+                assert!(wiring.live.borrow().as_ref().unwrap().parking.get());
+            } else {
+                // The no-room path quits without writing a fresh restore point.
+                wiring.live.borrow().as_ref().unwrap().link.quit.store(true, Relaxed);
+            }
+            (wiring.machine_tick)();
+
+            assert!(wiring.live.borrow().is_none());
+            assert!(!w.get_running());
+            assert!(!w.get_machine_takes_input());
+            assert!(!w.get_panel_lit());
+            let row = w.get_devices().row_data(0).unwrap();
+            assert!(!row.running);
+            assert_eq!(row.primary_label.to_string(), machine::Primary::On.label());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **§12.4 and §17 Q7: a parked device's glass shows the frame it stopped on.**

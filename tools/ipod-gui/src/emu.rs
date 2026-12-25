@@ -3124,7 +3124,9 @@ fn session(cfg: &Config, link: &Arc<Link>, first: bool, deaths: &mut Deaths) -> 
         // the window while the boot is still running, or has it die under them. Every one of those
         // used to throw the boot away. The cost of not throwing it away is one ~150 MB write at the
         // one instant the machine is guaranteed to be idle.
-        if booted_now && want_snapshot {
+        // If a stop was requested at this boot boundary, do not start an
+        // automatic snapshot just before processing the quit request.
+        if booted_now && want_snapshot && !link.quit.load(Ordering::Relaxed) {
             want_snapshot = false;
             let at = write_restore_point(cfg, &m, (fb_seq > 0).then_some(&fb[..]));
             link.parked.store(at.unwrap_or(0), Ordering::Relaxed);

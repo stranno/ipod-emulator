@@ -99,6 +99,7 @@ pub enum Verb {
     Games,
     // ── §22.4: the machine, as one switch ──
     Power,
+    QuickOff,
     // ── §21.3: the rest of the list, plus §24's `Reference` ──
     Files,
     Panel,
@@ -114,13 +115,14 @@ pub enum Verb {
 impl Verb {
     /// Every verb, in the order the page draws them. A sweep that walked a subset and believed it
     /// had walked the set is the shape this exists to prevent.
-    pub const ALL: [Verb; 14] = [
+    pub const ALL: [Verb; 15] = [
         Verb::Apple,
         Verb::Rockbox,
         Verb::Doom,
         Verb::Diagnostics,
         Verb::Games,
         Verb::Power,
+        Verb::QuickOff,
         Verb::Files,
         Verb::Panel,
         Verb::ThisIpod,
@@ -167,6 +169,7 @@ impl Verb {
             // thrown** — so [`power_row`] overwrites it. This is the off position's, because a
             // window that has not yet been told about a machine has not got one.
             Verb::Power => "Turn on",
+            Verb::QuickOff => "Turn off without saving",
             Verb::Files => "Files on the drive…",
             Verb::Panel => "Panel in its own window",
             Verb::ThisIpod => "This iPod",
@@ -183,7 +186,7 @@ impl Verb {
     fn group(self) -> i32 {
         match self {
             Verb::Apple | Verb::Rockbox | Verb::Doom | Verb::Diagnostics | Verb::Games => 0,
-            Verb::Power => 1,
+            Verb::Power | Verb::QuickOff => 1,
             // **`Reference` moved here from band 3 (§24), and the row's own note is the argument.**
             // It says the value column carries `Cmd-,` because *"the row is where somebody finds
             // out the key exists at all"* — and band 3 is `developer_only`, so with the switch off
@@ -348,6 +351,13 @@ pub fn view(s: &Settings, d: Option<&Device>, seen: &mut Presence, caps: Caps, n
             Verb::Diagnostics => diagnostics_row(s, d, seen, now),
             Verb::Games => games_row(now),
             Verb::Power => power_row(d, now),
+            Verb::QuickOff => {
+                if now.machine.is_some() {
+                    Row::go(verb, "stops without a new restore point")
+                } else {
+                    Row::no(verb, "no machine is running".into(), true)
+                }
+            }
             Verb::Files => files_row(d),
             Verb::Panel => panel_row(now),
             Verb::ThisIpod => this_ipod_row(s, d),

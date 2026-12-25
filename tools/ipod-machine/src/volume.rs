@@ -191,7 +191,15 @@ fn windows_space(at: &Path) -> Option<Space> {
         "$d=(Get-Item -LiteralPath $env:IPOD_PROBE_DIR).PSDrive; \
          Write-Output $d.Free; Write-Output $d.Name"
     );
-    let out = Command::new("powershell")
+    let mut command = Command::new("powershell");
+    // A GUI querying disk space must not create a visible console window.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = command
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .env("IPOD_PROBE_DIR", at)
         .stdin(Stdio::null())
