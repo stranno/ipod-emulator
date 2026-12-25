@@ -2,6 +2,161 @@
 
 use crate::*;
 
+/// Destination words seen at the guest's packet store or on the BCM request ring.
+/// 0 and 2 are the LCD and TV candidates identified in the 5.5G firmware.
+/// Count every observation, independently of the bounded diagnostic payload log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayTargets {
+    pub lcd: u64,
+    pub tv: u64,
+    pub other: u64,
+    pub last: Option<u32>,
+}
+
+impl DisplayTargets {
+    fn record(&mut self, target: u32) {
+        match target {
+            0 => self.lcd += 1,
+            2 => self.tv += 1,
+            _ => self.other += 1,
+        }
+        self.last = Some(target);
+    }
+}
+
+/// Read-only counters for complete requests actually received by the display service.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayRequests {
+    pub targets: DisplayTargets,
+    pub unexpected_op3_length: u64,
+    pub display_control: u64,
+    pub last_dac_encoding: Option<u32>,
+}
+
+impl DisplayRequests {
+    fn observe(&mut self, op: u32, pay: &[u8]) {
+        if op == 3 {
+            if pay.len() == 0x20 {
+                self.targets.record(u32::from_le_bytes(pay[..4].try_into().unwrap()));
+            } else {
+                self.unexpected_op3_length += 1;
+            }
+        }
+        // Some firmware paths use a formatted command instead of opcode 3. Count only
+        // text we actually saw on this ring; other services may never reach this model.
+        let contains = |needle: &[u8]| pay.windows(needle.len()).any(|w| w == needle);
+        if contains(b"display_control ") {
+            self.display_control += 1;
+            self.last_dac_encoding = if contains(b"display_control 2 dac=1 encoding=1\0")
+                || pay.ends_with(b"display_control 2 dac=1 encoding=1")
+            {
+                Some(1)
+            } else if contains(b"display_control 2 dac=1 encoding=5\0")
+                || pay.ends_with(b"display_control 2 dac=1 encoding=5")
+            {
+                Some(5)
+            } else {
+                None
+            };
+        }
+    }
+}
+
+/// Optional instruction-arrival measurements for the 5.5G 1.3 TV-out experiments.
+/// Addresses are OSOS-relative, and armed only after checking the relevant instruction
+/// signatures. This deliberately does not emulate a DAC or change any guest register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TvoutProbe {
+    target_pc: u32,
+    dac_pc: Option<u32>,
+    pub targets: DisplayTargets,
+    pub dac_calls: u64,
+    pub photo_dac_calls: u64,
+}
+
+impl TvoutProbe {
+    const STOCK_STORE: u32 = 0x0028_6b88;
+    const REDIRECT_STORE: u32 = 0x0073_5928;
+    const DAC_CALL: u32 = 0x0073_58e4;
+    const PHOTO_DAC: u32 = 0x001c_76f0;
+
+    pub fn for_osos(osos: &[u8]) -> Option<Self> {
+        let w = |at: u32| -> Option<u32> {
+            Some(u32::from_le_bytes(osos.get(at as usize..at as usize + 4)?.try_into().ok()?))
+        };
+        // Same offsets for the official and Linka 5.5G 1.3 profiles. Do not arm
+        // against another firmware, a bootloader, or an unrecognised hook.
+        if osos.len() != 0x736000
+            || w(0) != Some(0xea00_007a)
+            || w(0x7358c0) != Some(0xaa55_aa55)
+            || w(Self::STOCK_STORE + 4) != Some(0xe58d_202c)
+            || w(0x286be0) != Some(0xe3a0_1003)
+            || w(Self::PHOTO_DAC) != Some(0xe92d_4038)
+            || w(0x1c77ec) != Some(0xe3a0_3002)
+        {
+            return None;
+        }
+        let target_pc = match w(Self::STOCK_STORE)? {
+            0xe58d_1028 => Self::STOCK_STORE,
+            0xea12_bb64
+                if w(0x735920) == Some(0xe351_0000)
+                    && w(0x735924) == Some(0x03a0_1002)
+                    && w(Self::REDIRECT_STORE) == Some(0xe58d_1028)
+                    && w(0x73592c) == Some(0xeaed_4496) => Self::REDIRECT_STORE,
+            _ => return None,
+        };
+        let dac_pc = match w(0x1b0390)? {
+            0xe59f_1018 => None,
+            0xea16_154b
+                if w(0x7358c4) == Some(0xe92d_500f)
+                    && w(Self::DAC_CALL) == Some(0xebed_475e) => Some(Self::DAC_CALL),
+            _ => return None,
+        };
+        Some(Self {
+            target_pc,
+            dac_pc,
+            targets: DisplayTargets::default(),
+            dac_calls: 0,
+            photo_dac_calls: 0,
+        })
+    }
+
+    pub fn mode(&self) -> &'static str {
+        if self.target_pc == Self::REDIRECT_STORE {
+            "redirect"
+        } else if self.dac_pc.is_some() {
+            "dac-only"
+        } else {
+            "stock"
+        }
+    }
+
+    pub fn has_dac_stub(&self) -> bool {
+        self.dac_pc.is_some()
+    }
+
+    /// The low and SDRAM-alias PCs hash to the same bloom bit.
+    pub fn bloom(&self) -> u64 {
+        [Some(self.target_pc), self.dac_pc, Some(Self::PHOTO_DAC)]
+            .into_iter()
+            .flatten()
+            .fold(0, |mask, pc| mask | (1u64 << ((pc >> 2) & 63)))
+    }
+
+    pub(crate) fn observe(&mut self, pc: u32, r1: u32) {
+        // RetailOS uses these two aliases. The measured STR is unconditional and
+        // the redirect version has already executed its conditional MOV at this point.
+        let pc = pc & !0x1000_0000;
+        if pc == self.target_pc {
+            self.targets.record(r1);
+        } else if Some(pc) == self.dac_pc {
+            self.dac_calls += 1;
+        } else if pc == Self::PHOTO_DAC {
+            self.photo_dac_calls += 1;
+        }
+    }
+}
+
 /// The Broadcom BCM2722 video co-processor, at the level of its host protocol.
 ///
 /// `0x30000000` is not a panel controller — it is a bus window onto a second processor. Register
@@ -76,6 +231,7 @@ pub struct Bcm {
     pub gencmd: Vec<(u32, u32)>,
     /// Requests dropped because the header did not carry the magic, or the reply ring was full.
     pub gencmd_dropped: u64,
+    pub display_requests: DisplayRequests,
     /// Next handle to hand out, and the bump pointer surfaces are allocated from.
     next_handle: u32,
     next_surface: u32,
@@ -210,6 +366,7 @@ impl Bcm {
             registry: false,
             gencmd: Vec::new(),
             gencmd_dropped: 0,
+            display_requests: DisplayRequests::default(),
             next_handle: 1,
             next_surface: REG_SURFACE_BASE,
             surface_base: REG_SURFACE_BASE,
@@ -575,6 +732,8 @@ impl Bcm {
             }
             self.mem.insert(r + 0x10, nrd as u16);
             self.gencmd.push((op, len));
+            // Use the advertised length, not zero-padded ring bytes.
+            self.display_requests.observe(op, &pay[..len as usize]);
             if self.payloads.len() < 48 {
                 self.payloads.push((op, pay.clone()));
             }
@@ -714,5 +873,123 @@ impl Bcm {
             let w = ((val as u16) << 8) | self.pending as u16;
             self.write16(off & !1, w, off & 2 != 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tvout_tests {
+    use super::*;
+
+    /// Send a complete ring request and consume its reply, as the guest would.
+    fn send(b: &mut Bcm, op: u32, payload: &[u8]) {
+        let r = REG_BASE + REG_REC2;
+        let mut packet = vec![0u8; 0x10 + ((payload.len() + 15) & !15)];
+        packet[..4].copy_from_slice(&GENCMD_MAGIC.to_le_bytes());
+        packet[8..12].copy_from_slice(&op.to_le_bytes());
+        packet[12..14].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        packet[16..16 + payload.len()].copy_from_slice(payload);
+        let mut p = u32::from(b.mem[&(r + 0x20)]);
+        for pair in packet.chunks_exact(2) {
+            b.mem.insert(REG_BASE + p, u16::from_le_bytes([pair[0], pair[1]]));
+            p += 2;
+            if p >= REG_TX_HI {
+                p = REG_TX_LO;
+            }
+        }
+        b.mem.insert(r + 0x20, p as u16);
+        b.gencmd_pump();
+        let reply_end = b.mem[&(r + 0x40)];
+        b.mem.insert(r + 0x30, reply_end);
+    }
+
+    #[test]
+    fn tvout_counts_actual_requests_even_after_the_payload_log_fills() {
+        let mut b = Bcm::new(Bcm::HOST_BASE);
+        b.publish_registry();
+        let mut pay = [0u8; 0x20];
+        pay[0x0c..0x10].copy_from_slice(&123u32.to_le_bytes());
+        b.surfaces.insert(123, (REG_SURFACE_BASE, 1, 1, 2));
+        b.mem.insert(REG_SURFACE_BASE, 0xffff);
+        for target in [0u32, 2] {
+            pay[..4].copy_from_slice(&target.to_le_bytes());
+            send(&mut b, 3, &pay);
+        }
+        // Both destinations still render to the same emulated panel.
+        assert_eq!(b.frames, 2);
+        assert_eq!(b.panel[0], 0xffff);
+        // Keep sending without a surface, so buffer wrap and log saturation don't
+        // require hundreds of full panel copies.
+        pay[0x0c..0x10].fill(0);
+        for target in [0u32, 2].into_iter().cycle().take(198) {
+            pay[..4].copy_from_slice(&target.to_le_bytes());
+            send(&mut b, 3, &pay);
+        }
+        assert_eq!(b.payloads.len(), 48);
+        pay[..4].copy_from_slice(&9u32.to_le_bytes());
+        send(&mut b, 3, &pay);
+        send(&mut b, 3, &[2, 0]);
+        send(&mut b, 3, &[0; 16]);
+        send(&mut b, 0x99, b"display_control 2 dac=1 encoding=1\0");
+        assert_eq!(b.display_requests.targets, DisplayTargets {
+            lcd: 100, tv: 100, other: 1, last: Some(9),
+        });
+        assert_eq!(b.display_requests.unexpected_op3_length, 2);
+        assert_eq!(b.display_requests.display_control, 1);
+        assert_eq!(b.display_requests.last_dac_encoding, Some(1));
+        assert_eq!(b.gencmd_dropped, 0);
+    }
+
+    fn image(redirect: bool, dac: bool) -> Vec<u8> {
+        // Sparse signature fixture, not a copy of the firmware.
+        let mut osos = vec![0u8; 0x736000];
+        let mut put = |at: usize, word: u32| {
+            osos[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        };
+        put(0, 0xea00_007a);
+        put(0x7358c0, 0xaa55_aa55);
+        put(0x286b8c, 0xe58d_202c);
+        put(0x286be0, 0xe3a0_1003);
+        put(0x1c76f0, 0xe92d_4038);
+        put(0x1c77ec, 0xe3a0_3002);
+        put(0x286b88, if redirect { 0xea12_bb64 } else { 0xe58d_1028 });
+        put(0x1b0390, if dac { 0xea16_154b } else { 0xe59f_1018 });
+        if dac {
+            put(0x7358c4, 0xe92d_500f);
+            put(0x7358e4, 0xebed_475e);
+        }
+        if redirect {
+            put(0x735920, 0xe351_0000);
+            put(0x735924, 0x03a0_1002);
+            put(0x735928, 0xe58d_1028);
+            put(0x73592c, 0xeaed_4496);
+        }
+        osos
+    }
+
+    #[test]
+    fn guest_probe_recognises_stock_dac_and_redirect_and_counts_both_aliases() {
+        for (redirect, dac, mode) in [
+            (false, false, "stock"),
+            (false, true, "dac-only"),
+            (true, true, "redirect"),
+        ] {
+            let mut probe = TvoutProbe::for_osos(&image(redirect, dac)).unwrap();
+            assert_eq!(probe.mode(), mode);
+            assert_eq!(probe.has_dac_stub(), dac);
+            let pc = if redirect { TvoutProbe::REDIRECT_STORE } else { TvoutProbe::STOCK_STORE };
+            assert_ne!(probe.bloom() & (1u64 << ((pc >> 2) & 63)), 0);
+            probe.observe(pc, 0);
+            probe.observe(pc | 0x1000_0000, 2);
+            probe.observe(pc + 4, 9);
+            probe.observe(TvoutProbe::DAC_CALL, 0);
+            probe.observe(TvoutProbe::PHOTO_DAC | 0x1000_0000, 0);
+            assert_eq!(probe.targets, DisplayTargets { lcd: 1, tv: 1, other: 0, last: Some(2) });
+            assert_eq!(probe.dac_calls, if dac { 1 } else { 0 });
+            assert_eq!(probe.photo_dac_calls, 1);
+        }
+        let mut bad = image(true, true);
+        bad[0x735924] ^= 1;
+        assert!(TvoutProbe::for_osos(&bad).is_none());
+        assert!(TvoutProbe::for_osos(&[]).is_none());
     }
 }

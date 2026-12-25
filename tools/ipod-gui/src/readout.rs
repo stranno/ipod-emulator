@@ -298,6 +298,48 @@ fn panel_group(g: &mut Vec<Gauge>, out: &Out, fresh: Freshness) {
     // §12.8: *"a level that is not moving and a pin that is not pulsing are different diagnoses."*
     let (up, down) = out.backlight_steps;
     g.push(Gauge::new(p, "steps up / down", format!("{up} / {down}"), fresh));
+    tvout_group(g, &out.stats, fresh);
+}
+
+/// Separate what RetailOS put in its packet from what the emulated BCM received.
+/// Neither is a measurement of voltage or video on the physical TV connector.
+fn tvout_group(g: &mut Vec<Gauge>, s: &Stats, fresh: Freshness) {
+    let p = Group::Panel;
+    let counts = |t: &ipod_machine::DisplayTargets| {
+        format!("{} / {} / {}", grouped(t.lcd), grouped(t.tv), grouped(t.other))
+    };
+    let last = |t: &ipod_machine::DisplayTargets| {
+        t.last.map(|n| n.to_string()).unwrap_or_else(|| UNMEASURED.into())
+    };
+    if let Some(probe) = s.tvout_probe {
+        g.push(Gauge::new(p, "TV-out guest probe", probe.mode().into(), fresh));
+        g.push(Gauge::new(p, &format!("guest LCD/TV/other {RESTARTS}"), counts(&probe.targets), fresh));
+        g.push(Gauge::new(p, &format!("guest last target {RESTARTS}"), last(&probe.targets), fresh));
+        let label = format!("DAC stub calls {RESTARTS}");
+        if probe.has_dac_stub() {
+            g.push(Gauge::new(p, &label, grouped(probe.dac_calls), fresh));
+        } else {
+            g.push(Gauge::nothing(p, &label));
+        }
+        g.push(Gauge::new(
+            p, &format!("photo DAC routine {RESTARTS}"), grouped(probe.photo_dac_calls), fresh,
+        ));
+    } else {
+        g.push(Gauge::new(p, "TV-out guest probe", "not armed".into(), fresh));
+    }
+    if let Some(bus) = s.display_requests {
+        g.push(Gauge::new(p, &format!("BCM LCD/TV/other {RESTARTS}"), counts(&bus.targets), fresh));
+        g.push(Gauge::new(p, &format!("BCM last target {RESTARTS}"), last(&bus.targets), fresh));
+        g.push(Gauge::new(p, &format!("BCM op3 wrong len {RESTARTS}"), grouped(bus.unexpected_op3_length), fresh));
+        g.push(Gauge::new(p, &format!("BCM display_control {RESTARTS}"), grouped(bus.display_control), fresh));
+        g.push(Gauge::new(
+            p, &format!("BCM DAC encoding {RESTARTS}"),
+            bus.last_dac_encoding.map(|n| n.to_string()).unwrap_or_else(|| UNMEASURED.into()),
+            fresh,
+        ));
+    } else {
+        g.push(Gauge::nothing(p, "BCM LCD/TV/other"));
+    }
 }
 
 fn input_group(g: &mut Vec<Gauge>, s: &Stats, fresh: Freshness) {
@@ -488,6 +530,30 @@ mod tests {
         let o = out(Phase::Running, stats);
         let l = Life::read(&o, &crate::emu::BootTarget::Os, None);
         (o, l)
+    }
+
+    #[test]
+    fn tvout_requests_are_in_the_panel_and_copied_readout() {
+        let (o, l) = running(Stats {
+            display_requests: Some(ipod_machine::DisplayRequests {
+                targets: ipod_machine::DisplayTargets {
+                    lcd: 23, tv: 7, other: 1, last: Some(2),
+                },
+                unexpected_op3_length: 2,
+                display_control: 1,
+                last_dac_encoding: Some(1),
+            }),
+            ..Stats::default()
+        });
+        let g = read(&o, &l, Some(10));
+        let row = |label: &str| g.iter().find(|r| r.group == Group::Panel && r.label == label).unwrap();
+        assert_eq!(row("BCM LCD/TV/other *").value, "23 / 7 / 1");
+        assert_eq!(row("BCM last target *").value, "2");
+        assert_eq!(row("BCM op3 wrong len *").value, "2");
+        assert_eq!(row("BCM DAC encoding *").value, "1");
+        let text = as_text(&g, Freshness::Live);
+        assert!(text.contains("BCM LCD/TV/other *"));
+        assert!(text.contains("23 / 7 / 1"));
     }
 
     /// **Every one of §12.8's seven groups is on the page, always** — and the page is not a list

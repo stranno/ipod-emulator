@@ -46,7 +46,7 @@ pub use hw::audio::Audio;
 use hw::audio::{IISCONFIG, IISFIFO_CFG, IISFIFO_WR, IIS_BLOCK, IIS_BLOCK_LEN, IIS_TX_FREE_EMPTY};
 pub use hw::ata::{Ata, PpDmaCtl};
 pub use hw::cop::{Core};
-pub use hw::video::{Bcm, BcmOp};
+pub use hw::video::{Bcm, BcmOp, DisplayRequests, DisplayTargets, TvoutProbe};
 pub use hw::piezo::{Fire, Piezo, Tone};
 pub use hw::usb::Usb;
 pub mod compose;
@@ -4542,6 +4542,8 @@ pub struct Machine {
     /// slot. Anything that hooks the call instruction misses both.
     pub enter_pcs: Vec<u32>,
     pub enter_bloom: u64,
+    /// Optional fixed-size, read-only TV-out instruction probes. Not snapshot state.
+    pub tvout_probe: Option<TvoutProbe>,
     pub enter_log: Capped<(u32, u32, [u32; 8], u64)>,
     /// `(pc, lr) -> count`, **uncapped**. `NEXT.md` has described this histogram as "the honest
     /// census" to read when the detail rows are truncated — which was only true below the log's own
@@ -5165,6 +5167,7 @@ impl Machine {
             unmapped_regs: Capped::new(64),
             enter_pcs: Vec::new(),
             enter_bloom: 0,
+            tvout_probe: None,
             enter_log: Capped::new(65536),
             enter_callers: BTreeMap::new(),
             force_sems: Vec::new(),
@@ -9949,14 +9952,18 @@ pub fn install_game_stubs(&mut self, exe_stem: &str, o: GameStubs) -> bool {
             // Argument capture on arrival. The bloom is what keeps this off the hot path: one
             // 64-bit test rejects every PC that is not watched, and the linear scan runs only on a
             // hit or a collision.
-            if self.enter_bloom & (1u64 << ((pc >> 2) & 63)) != 0 && self.enter_pcs.contains(&pc) {
-                let r = &self.cpu.regs;
-                let (args, lr, n) = ([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]], r[14], self.executed as u64);
-                // The caller histogram is tallied here, not derived from the log below it — the log
-                // caps at 65 536 and the histogram is what the instrument table tells readers to
-                // trust when the detail rows are truncated.
-                *self.enter_callers.entry((pc, lr)).or_insert(0) += 1;
-                self.enter_log.push((pc, lr, args, n));
+            if self.enter_bloom & (1u64 << ((pc >> 2) & 63)) != 0 {
+                if let Some(probe) = self.tvout_probe.as_mut() {
+                    probe.observe(pc, self.cpu.regs[1]);
+                }
+                if self.enter_pcs.contains(&pc) {
+                    let r = &self.cpu.regs;
+                    let (args, lr, n) = ([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]], r[14], self.executed as u64);
+                    // The caller histogram is tallied here, not derived from the log below it.
+                    // It stays independent of the fixed-size TV-out counters.
+                    *self.enter_callers.entry((pc, lr)).or_insert(0) += 1;
+                    self.enter_log.push((pc, lr, args, n));
+                }
             }
             // Bypass #17, off unless asked for: return from `KS_pend` as though the semaphore had
             // already been signalled. Placed after the arrival capture so `--enterlog` on the same

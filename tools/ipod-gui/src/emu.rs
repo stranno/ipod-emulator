@@ -863,6 +863,8 @@ pub struct Stats {
     /// in the UI rather than left to read as "RetailOS has never drawn".
     pub bcm_frames: u64,
     pub bcm_commands: usize,
+    pub display_requests: Option<ipod_machine::DisplayRequests>,
+    pub tvout_probe: Option<ipod_machine::TvoutProbe>,
 }
 
 impl Stats {
@@ -1470,6 +1472,14 @@ pub fn build(cfg: &Config, first: bool) -> Result<Machine, String> {
         // arrangement the hardware has. Nothing is mirrored at 0: before RetailOS programs that
         // window it is running from `0x1000xxxx`, and after it, address 0 *is* SDRAM.
         ipod_machine::place_image(&mut m, load_at, &osos);
+        // A guest-side observation is useful even if the HLE never forwards the
+        // request to its BCM ring. Arm only on a recognised 5.5G OSOS image.
+        if load_at == 0x1000_0000 {
+            m.tvout_probe = ipod_machine::TvoutProbe::for_osos(&osos);
+            if let Some(probe) = m.tvout_probe {
+                m.enter_bloom |= probe.bloom();
+            }
+        }
         // **Where the machine starts, decided here and read back by the run loop.** `Machine::new`
         // puts the PC at the placeholder app's entry, which is 0; `session` used to re-decide the
         // address with a second `if cfg.boot.is_os()` of its own, and two places deciding one thing
@@ -2065,7 +2075,9 @@ fn collect(m: &Machine, started: Instant, base: (u64, u32, u64)) -> Stats {
     if let Some(b) = &m.mem.bcm {
         s.bcm_frames = b.frames;
         s.bcm_commands = b.commands.len();
+        s.display_requests = Some(b.display_requests);
     }
+    s.tvout_probe = m.tvout_probe;
     // The click. `piezo` is a plain field rather than an `Option` — it observes and never owns, so
     // it is attached unconditionally and a run with no clicks reports zero rather than nothing.
     s.piezo_clicks = m.mem.piezo.fires;
