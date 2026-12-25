@@ -8508,11 +8508,8 @@ fn library_moved(
 /// want."* It reports the path and the size afterwards, because a file written somewhere nobody
 /// named is a file nobody finds.
 ///
-/// **`Copy this readout` refuses**, and it is the same refusal every copy control in this window
-/// carries: `caps().clipboard` is `false` because nothing in this dependency graph reaches a
-/// pasteboard, and the route is a `.slint` `TextInput` rather than a crate. The text is built
-/// anyway — `readout::as_text` is what would go on the clipboard — so the day the route exists this
-/// is one line rather than a page.
+/// **`Save this readout` appends a complete, labelled sample to data/readouts.log.**
+/// No clipboard or extra dependency is required, and previous samples are preserved.
 fn readout_act(live: &Rc<RefCell<Option<Live>>>, which: i32) -> String {
     let held = live.borrow();
     let Some(l) = held.as_ref() else {
@@ -8553,14 +8550,37 @@ fn readout_act(live: &Rc<RefCell<Option<Live>>>, which: i32) -> String {
             };
             let fresh = machine::Freshness::of(&life, Some(0));
             let text = readout::as_text(&readout::read(&out, &life, Some(0)), fresh);
+            let provenance = readout::provenance(&out.stats);
             drop(out);
-            format!(
-                "This build has no clipboard, so the {} lines of the readout were not copied.",
-                text.lines().count()
-            )
+            let at = ipod_machine::settings::data_dir().join("readouts.log");
+            let now = ipod_machine::settings::now_unix();
+            match append_readout(&at, &l.device.name, now, &provenance, &text) {
+                Ok(()) => format!("Saved readout: {}", at.display()),
+                Err(e) => format!("{}: {e}", at.display()),
+            }
         }
         _ => format!("row {which} is not one of the Readout's two actions"),
     }
+}
+
+/// Append an explicit sample, not a per-frame trace. The file stays open only during
+/// this small write, and the device name and timestamp separate consecutive captures.
+fn append_readout(
+    at: &std::path::Path,
+    device: &str,
+    when: u64,
+    provenance: &str,
+    text: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = at.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let report = format!(
+        "===== device: {device:?} | unix: {when} =====\n{provenance}\n\n{text}\n"
+    );
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(at)?;
+    file.write_all(report.as_bytes())
 }
 
 /// §12.8's Readout — the seven headings, every Gauge, and the two pinned actions.
@@ -8642,16 +8662,11 @@ fn push_readout(
         "There is no machine, so there is no frame to write."
             .into(),
     );
-    // The same measured capability every other copy control on every other page reads, so this one
-    // cannot claim a clipboard the rest of the window says it has not got.
-    window.set_readout_copy_enabled(caps().clipboard && live.is_some());
+    // Keep the existing Slint copy-* bindings, but this action now saves to a file
+    // rather than requiring a clipboard. Like the screenshot, it needs a live device.
+    window.set_readout_copy_enabled(live.is_some());
     window.set_readout_copy_reason(
-        if live.is_none() {
-            "There is no machine, so there is nothing to copy."
-        } else {
-            "Nothing in this build reaches a pasteboard."
-        }
-        .into(),
+        "There is no machine, so there is nothing to save.".into(),
     );
 }
 
@@ -8939,6 +8954,22 @@ pub(crate) mod tests {
         let d = std::env::temp_dir().join(format!("ipod-gui-test-{what}-{}", std::process::id()));
         std::fs::create_dir_all(&d).expect("a temp directory");
         d
+    }
+
+    #[test]
+    fn readout_log_preserves_samples_from_different_devices() {
+        let dir = temp_dir("readout-log");
+        let at = dir.join("readouts.log");
+        let _ = std::fs::remove_file(&at);
+        append_readout(&at, "DAC PAL", 100, "cold boot", "guest LCD/TV/other: 220 / 0 / 0\n").unwrap();
+        append_readout(&at, "REDIRECT", 101, "cold boot", "guest LCD/TV/other: 0 / 220 / 0\n").unwrap();
+        let text = std::fs::read_to_string(&at).unwrap();
+        assert!(text.contains("device: \"DAC PAL\" | unix: 100"));
+        assert!(text.contains("device: \"REDIRECT\" | unix: 101"));
+        assert!(text.contains("220 / 0 / 0"));
+        assert!(text.contains("0 / 220 / 0"));
+        assert!(text.find("DAC PAL").unwrap() < text.find("REDIRECT").unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// **§13's list is read out of each title's manifest: its own name, its own cover, and whether

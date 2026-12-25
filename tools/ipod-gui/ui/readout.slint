@@ -28,7 +28,7 @@ import { DrawerHeader, Gauge, GaugeRow, Row, Scroll } from "primitives.slint";
 export component ReadoutPage inherits Rectangle {
     // §12.8's seven headings, in its order, **already carrying their freshness** — `MACHINE`, or
     // `MACHINE — stale`. `readout::Group::line` is what appends it, so the word that says how old
-    // this page is exists in one place and reaches the clipboard copy as well as the screen.
+    // this page is exists in one place and reaches the saved readout as well as the screen.
     in property <[string]> headings;
     in property <[GaugeRow]> rows;
     // §12.8's PROVENANCE paragraph: what a restore carried in, and the legend for the marker five
@@ -166,7 +166,8 @@ export component ReadoutPage inherits Rectangle {
         Row {
             index: 1;
             count: 2;
-            label: "Copy this readout";
+            label: "Save this readout";
+            value: "readouts.log";
             enabled: root.copy-enabled;
             reason: root.copy-reason;
             machine-rule: false;
