@@ -53,12 +53,18 @@
 //! timing out, which is the difference between an instrument that reports an absence and one that
 //! is absent.
 
-use crate::emu::{self, Link};
-use ipod_machine::{wheel_button, WheelEvent};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use crate::emu::Link;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+#[cfg(any(unix, test))]
+use crate::emu;
+#[cfg(any(unix, test))]
+use ipod_machine::{wheel_button, WheelEvent};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 
 /// Not an address. Asking for a count through the same request channel keeps the run loop
 /// with one place that answers questions, rather than two that can drift apart.
@@ -96,6 +102,7 @@ pub fn attach(link: &Arc<Link>) {
 ///
 /// A command can sleep for a third of a second (`wheel`) or wait three (`peek`); holding the
 /// bench's lock across one would stop the window starting a machine while a driver scrolled.
+#[cfg(any(unix, test))]
 fn on_the_bench() -> Option<Arc<Link>> {
     BENCH.lock().unwrap().clone()
 }
@@ -127,6 +134,7 @@ pub fn listening(path: &Path) -> String {
 /// **Binding is the caller's to fail on.** An error here is returned rather than logged, because a
 /// launch that asked for a socket and got a window without one is indistinguishable, from the
 /// outside, from a socket nobody could connect to.
+#[cfg(unix)]
 pub fn serve(path: &Path) -> Result<(), String> {
     // A socket left by a previous run would make `bind` fail with EADDRINUSE, and the previous run
     // is gone -- the file is not a lock, it is litter.
@@ -145,6 +153,18 @@ pub fn serve(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The control socket is an optional Unix-only transport. Fail explicitly
+/// when requested on another platform, rather than starting an unreachable
+/// listener or removing anything at the supplied path.
+#[cfg(not(unix))]
+pub fn serve(path: &Path) -> Result<(), String> {
+    Err(format!(
+        "{}: --control requires a Unix domain socket; unavailable on this platform",
+        path.display()
+    ))
+}
+
+#[cfg(unix)]
 fn session(stream: UnixStream) -> Result<(), String> {
     let mut out = stream.try_clone().map_err(|e| e.to_string())?;
     for line in BufReader::new(stream).lines() {
@@ -173,6 +193,7 @@ fn session(stream: UnixStream) -> Result<(), String> {
 /// needs a machine; rather than each of them discovering that for itself — `peek` by timing out
 /// after three seconds, `wheel` by sleeping through a scroll nothing received — there is one gate
 /// here, and it answers in a sentence that says what to do next.
+#[cfg(any(unix, test))]
 fn command(line: &str, link: Option<&Arc<Link>>) -> String {
     let mut it = line.split_whitespace();
     let verb = it.next().unwrap_or("");
@@ -470,6 +491,7 @@ fn command(line: &str, link: Option<&Arc<Link>>) -> String {
 /// **Held against the `match` by a test**, in the shape `args.rs` uses for `--help`: a verb the
 /// dispatcher answers and this text does not name is a verb nobody can find, and a verb named here
 /// that the dispatcher refuses is worse — it reads exactly like a working one.
+#[cfg(any(unix, test))]
 const HELP: &str = "ok help
 help — this
 state — phase, instructions, panel, and the wheel as the machine has it
@@ -634,11 +656,20 @@ mod tests {
         assert!(command("state", on_the_bench().as_ref()).starts_with("ok bench=empty"));
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn requesting_the_control_socket_reports_unsupported() {
+        let path = Path::new("unused-control.sock");
+        let err = serve(path).expect_err("no Unix socket listener on this platform");
+        assert!(err.contains("--control requires a Unix domain socket"), "{err}");
+    }
+
     /// **The regression test for the whole of this: a socket that can be reached.**
     ///
     /// `serve` had no caller for its entire life and nothing said so. This binds one, connects to
     /// it the way a shell would, and reads two replies off it — so a future edit that leaves
     /// `serve` uncalled still cannot leave it unreachable.
+    #[cfg(unix)]
     #[test]
     fn the_socket_binds_and_answers_a_connection() {
         let _serial = SERIAL.lock().unwrap();
