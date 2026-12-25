@@ -1,0 +1,111 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      RUST_TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '3'
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: target
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up stable Rust (MSVC)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
+          rustup target add $env:RUST_TARGET --toolchain stable
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install Windows x64 target' }
+          rustc +stable --version
+          cargo +stable --version
+
+      - name: Build emulator and developer tools
+        run: |
+          cargo +stable build --release --locked --target $env:RUST_TARGET `
+            -p ipod-gui -p ipod-machine -p eapp-inspect -p arm7tdmi --bins
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+
+      - name: Smoke-test synthetic boot ROM generation
+        run: |
+          $bin = Join-Path $env:CARGO_TARGET_DIR "$env:RUST_TARGET/release"
+          $boot = Join-Path $bin 'ipod-boot.exe'
+          $nor = Join-Path $env:RUNNER_TEMP "ipod-synthetic-smoke-$env:GITHUB_RUN_ID.bin"
+          try {
+            & $boot make-nor --model A146 --seed 5 $nor
+            if ($LASTEXITCODE -ne 0) { throw 'ipod-boot make-nor failed' }
+            if (!(Test-Path -LiteralPath $nor -PathType Leaf)) {
+              throw 'Synthetic NOR was not created'
+            }
+            if ((Get-Item -LiteralPath $nor).Length -ne 1048576) {
+              throw 'Synthetic NOR has an unexpected length (expected 1 MiB)'
+            }
+            Write-Host 'Synthetic NOR generated successfully; no Apple firmware required.'
+          } finally {
+            if (Test-Path -LiteralPath $nor) { Remove-Item -LiteralPath $nor -Force }
+          }
+
+      - name: Package portable Windows build
+        run: |
+          $bin = Join-Path $env:CARGO_TARGET_DIR "$env:RUST_TARGET/release"
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          $stage = Join-Path $dist 'ipod5g-windows-x86_64'
+          $tools = Join-Path $stage 'tools'
+          $zip = Join-Path $dist 'ipod5g-windows-x86_64.zip'
+
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          Copy-Item -LiteralPath (Join-Path $bin 'ipod-emulator.exe') -Destination $stage
+          foreach ($name in @('ipod-boot', 'trace', 'dis', 'tcb', 'eapp-inspect', 'disasm', 'ipod-film', 'covscan', 'snippet')) {
+            $exe = Join-Path $bin "$name.exe"
+            if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing build output: $exe" }
+            Copy-Item -LiteralPath $exe -Destination $tools
+          }
+          Copy-Item -LiteralPath 'LICENSE', 'README.md', 'CHANGELOG.md' -Destination $stage
+          Copy-Item -LiteralPath 'tools/ipod-gui/README.md' -Destination (Join-Path $stage 'README-window.md')
+          Copy-Item -LiteralPath 'tools/ipod-boot/README.md' -Destination (Join-Path $tools 'README-recipes.md')
+
+          @(
+            "Commit: $env:GITHUB_SHA"
+            "Ref: $env:GITHUB_REF"
+            "Target: $env:RUST_TARGET"
+            "Rust: $(rustc +stable --version)"
+            "Cargo: $(cargo +stable --version)"
+            "Source: https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
+            'No Apple firmware, NOR dumps or disk images are included.'
+          ) | Set-Content -LiteralPath (Join-Path $stage 'BUILD-INFO.txt') -Encoding utf8
+
+          Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ipod5g-windows-x86_64.zip" | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+          Get-Item -LiteralPath $zip | Select-Object Name, Length
+          Get-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt')
+
+      - name: Upload Windows ZIP and SHA-256
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipod5g-windows-x86_64-${{ github.run_number }}
+          path: |
+            dist/ipod5g-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
